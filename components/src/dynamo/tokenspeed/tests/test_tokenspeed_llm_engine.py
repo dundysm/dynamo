@@ -158,6 +158,36 @@ def test_build_sampling_params_uses_dynamic_max_tokens():
     assert params["max_new_tokens"] == 7
 
 
+@pytest.mark.parametrize(
+    "max_tokens,model_max_len,expected",
+    [
+        (8, None, 8),  # A smaller client budget is kept.
+        (64, None, 32),  # A larger one is clamped.
+        (None, None, 32),  # No budget and no context length: the ceiling.
+        (None, 1000, 32),  # The remaining context is clamped too.
+        (None, 20, 17),  # Less context left than the ceiling.
+    ],
+)
+def test_build_sampling_params_caps_at_max_output_tokens(
+    max_tokens, model_max_len, expected
+):
+    params = build_sampling_params(
+        {"token_ids": [1, 2, 3], "stop_conditions": {"max_tokens": max_tokens}},
+        model_max_len=model_max_len,
+        max_output_tokens=32,
+    )
+
+    assert params["max_new_tokens"] == expected
+
+
+def test_build_sampling_params_rejects_min_tokens_above_max_output_tokens():
+    with pytest.raises(InvalidArgument, match="min_tokens"):
+        build_sampling_params(
+            {"token_ids": [1], "stop_conditions": {"min_tokens": 40}},
+            max_output_tokens=32,
+        )
+
+
 def test_convert_streaming_output_carries_only_new_tokens():
     assert convert_output_to_chunk(wire_output([11, 12])) == {
         "index": 0,

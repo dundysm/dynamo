@@ -44,6 +44,7 @@ from dynamo.common.backend.engine import (
 from dynamo.common.backend.publisher import KvEventSource, ZmqSource
 from dynamo.common.backend.worker import WorkerConfig
 from dynamo.common.constants import DisaggregationMode
+from dynamo.common.output_token_limit import cap_output_tokens
 from dynamo.common.utils import nvtx_utils as _nvtx
 from dynamo.common.utils.engine_response import normalize_finish_reason
 from dynamo.common.utils.structural_tag import serialize_structural_tag
@@ -92,6 +93,7 @@ class TokenspeedLLMEngine(LLMEngine):
         engine_startup_timeout: float = 3600.0,
         bootstrap_host: str | None = None,
         freeze_gc_after_init: bool = False,
+        max_output_tokens: int | None = None,
     ):
         self.server_args = server_args
         self.engine_argv = list(engine_argv or [])
@@ -99,6 +101,8 @@ class TokenspeedLLMEngine(LLMEngine):
         self.engine_startup_timeout = engine_startup_timeout
         self.bootstrap_host = bootstrap_host
         self.freeze_gc_after_init = freeze_gc_after_init
+        # --max-output-tokens: the worker-side output ceiling.
+        self.max_output_tokens = max_output_tokens
         self.disaggregation_mode = resolve_disaggregation_mode(server_args)
         # Attention-DP ranks, one engine each.
         self._dp_size = attention_dp_size(server_args)
@@ -138,6 +142,7 @@ class TokenspeedLLMEngine(LLMEngine):
             engine_startup_timeout=config.engine_startup_timeout,
             bootstrap_host=config.bootstrap_host,
             freeze_gc_after_init=config.freeze_gc_after_init,
+            max_output_tokens=config.max_output_tokens,
         )
         worker_config = WorkerConfig.from_runtime_config(
             config,
@@ -390,8 +395,14 @@ class TokenspeedLLMEngine(LLMEngine):
             dp_size=self._dp_size,
         )
         _validate_single_choice_sampling(request)
-        sampling_params = build_sampling_params(request, self._model_max_len)
-        if self.disaggregation_mode == DisaggregationMode.PREFILL:
+        prefill = self.disaggregation_mode == DisaggregationMode.PREFILL
+        sampling_params = build_sampling_params(
+            request,
+            self._model_max_len,
+            # Prefill generates one token; decode checks the ceiling.
+            max_output_tokens=None if prefill else self.max_output_tokens,
+        )
+        if prefill:
             sampling_params["max_new_tokens"] = 1
             sampling_params.pop("min_new_tokens", None)
             # TokenSpeed runs a prefill request on rank room % dp_size, where
@@ -618,6 +629,7 @@ def _coalesce(items: list[Any], cancelled: bool) -> GenerateChunk | None:
 def build_sampling_params(
     request: GenerateRequest,
     model_max_len: int | None = None,
+    max_output_tokens: int | None = None,
 ) -> dict[str, Any]:
     sampling_options = request.get("sampling_options", {}) or {}
     stop_conditions = request.get("stop_conditions", {}) or {}
@@ -661,6 +673,13 @@ def build_sampling_params(
     min_tokens = stop_conditions.get("min_tokens")
     if min_tokens is not None:
         params["min_new_tokens"] = min_tokens
+
+    if max_output_tokens is not None:
+        # Smaller client budgets are kept, larger and omitted ones are clamped,
+        # and a min_tokens above the result is rejected.
+        params["max_new_tokens"] = cap_output_tokens(
+            params.get("max_new_tokens"), max_output_tokens, min_tokens
+        )
 
     ignore_eos = stop_conditions.get("ignore_eos")
     if ignore_eos is not None:

@@ -236,7 +236,11 @@ def native(monkeypatch):
 
 
 def make_engine(
-    kv_block_size=None, bootstrap_host=None, freeze_gc_after_init=False, **overrides
+    kv_block_size=None,
+    bootstrap_host=None,
+    freeze_gc_after_init=False,
+    max_output_tokens=None,
+    **overrides,
 ):
     engine = TokenspeedLLMEngine(
         server_args(**overrides),
@@ -244,6 +248,7 @@ def make_engine(
         kv_block_size=kv_block_size,
         bootstrap_host=bootstrap_host,
         freeze_gc_after_init=freeze_gc_after_init,
+        max_output_tokens=max_output_tokens,
     )
     # abort() waits this long for the engine's final chunk (tokenspeed#3227).
     engine._abort_grace_s = 0
@@ -342,6 +347,29 @@ def test_worker_options_come_from_flags_or_env(monkeypatch, source):
     assert config.freeze_gc_after_init is True
     # Dynamo's options never reach the TokenSpeed launcher.
     assert config.engine_argv == ["--model", "m"]
+
+
+@pytest.mark.parametrize("source", ["cli", "env"])
+async def test_max_output_tokens_reaches_the_engine(monkeypatch, source):
+    class NativeArgs:
+        @staticmethod
+        def add_cli_args(parser):
+            parser.add_argument("--model")
+
+        @staticmethod
+        def from_cli_args(parsed):
+            return server_args(**vars(parsed))
+
+    monkeypatch.setattr(args, "_server_args_cls", lambda: NativeArgs)
+    monkeypatch.delenv("DYN_OUTPUT_TOKEN_LIMIT", raising=False)
+    cli = ["--model", "m"]
+    if source == "cli":
+        cli += ["--max-output-tokens", "64"]
+    else:
+        monkeypatch.setenv("DYN_OUTPUT_TOKEN_LIMIT", "64")
+    engine, _ = await TokenspeedLLMEngine.from_args(cli)
+    assert engine.max_output_tokens == 64
+    assert engine.engine_argv == ["--model", "m"]
 
 
 @pytest.mark.parametrize("block_size", ["0", "-16"])
@@ -633,6 +661,57 @@ async def test_generate_forwards_handoff_and_preserves_decode_budget(native, mod
             assert submitted.sampling_params["max_new_tokens"] == 30
             assert submitted.sampling_params["min_new_tokens"] == 10
         assert engine._requests == {}
+    finally:
+        await engine.cleanup()
+
+
+@pytest.mark.parametrize("mode", ["null", "prefill", "decode"])
+async def test_generate_applies_max_output_tokens(native, mode):
+    native.respond = lambda request: [finished([20])]
+    engine = make_engine(
+        max_output_tokens=16, disaggregation_mode=mode, host="prefill.example"
+    )
+    await engine.start(worker_id=1)
+    request = {
+        "token_ids": [10, 11],
+        "stop_conditions": {"max_tokens": 30, "min_tokens": 10},
+    }
+    if mode != "null":
+        request["bootstrap_info"] = {
+            "bootstrap_host": "selected-prefill.example",
+            "bootstrap_port": 9010,
+            "bootstrap_room": 0,
+        }
+    try:
+        await drain(engine.generate(request, context("request-1")))
+        [submitted] = native.submitted
+        if mode == "prefill":
+            # Prefill still makes its single token; decode enforces the ceiling.
+            assert submitted.sampling_params["max_new_tokens"] == 1
+        else:
+            assert submitted.sampling_params["max_new_tokens"] == 16
+            assert submitted.sampling_params["min_new_tokens"] == 10
+    finally:
+        await engine.cleanup()
+
+
+@pytest.mark.parametrize("mode", ["null", "decode"])
+async def test_generate_rejects_min_tokens_above_max_output_tokens(native, mode):
+    engine = make_engine(max_output_tokens=16, disaggregation_mode=mode)
+    await engine.start(worker_id=1)
+    request = {
+        "token_ids": [10, 11],
+        "stop_conditions": {"max_tokens": 30, "min_tokens": 20},
+        "bootstrap_info": {
+            "bootstrap_host": "selected-prefill.example",
+            "bootstrap_port": 9010,
+            "bootstrap_room": 0,
+        },
+    }
+    try:
+        with pytest.raises(InvalidArgument, match="min_tokens"):
+            await drain(engine.generate(request, context("request-1")))
+        assert native.submitted == []
     finally:
         await engine.cleanup()
 

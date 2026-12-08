@@ -508,9 +508,9 @@ class DynamoRuntimeArgGroup(ArgGroup):
             env_var="DYN_OUTPUT_TOKEN_LIMIT",
             default=None,
             arg_type=int,
-            help="Worker-side output token ceiling for vLLM, SGLang, and "
-            "TensorRT-LLM. Smaller client budgets are honored; larger budgets "
-            "are clamped. Disabled by default.",
+            help="Worker-side output token ceiling for vLLM, SGLang, "
+            "TensorRT-LLM, and TokenSpeed. Smaller client budgets are "
+            "honored; larger budgets are clamped. Disabled by default.",
         )
 
         add_argument(
